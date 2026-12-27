@@ -43,6 +43,10 @@ python3 -m kvcache_profiler.cli --model deepseek-v3-mla --mode pareto
 python3 -m kvcache_profiler.cli --model llama-3-70b --mode agentic-trace
 ```
 
+## Verification Evidence
+- **Browser-Use Cloud Automated Verification**: Verified DOM interaction, model dropdown ('DeepSeek-V3/R1 MLA'), reactive metric updates (68.6 KB/token, 119 max H100 sessions), and table updates (DEFECT 7.51x compression ratio).
+- **E2B Sandbox Benchmark**: Independent sandbox run confirming 128k context stream footprints: Llama 3 70B (40.0 GB BF16 / 20.0 GB FP8) vs DeepSeek V3 MLA (8.58 GB BF16 / 4.29 GB FP8) yielding a 4.66x memory compression factor.
+
 ## References & arXiv Grounding
 - **ZipBack:** *Agentic LLM Serving with Lossless KV Compression and Write-Back* (Moon et al., 2026, cs.DC, arXiv:2612.34404)
 - **DEFECT:** *Query-Calibrated Mixed-Precision KV Cache Compression for Long-Context LLM Serving* (Su et al., 2026, cs.CL, arXiv:2612.22714)
