@@ -1,16 +1,4 @@
 # KV-Cache Serving & Memory Hierarchy Profiler (kv-cache-profiler)
 
 ## Overview
-`kv-cache-profiler` provides analytical and empirical profiling of large language model (LLM) serving bottlenecks, focused on key-value (KV) cache memory expansion, attention representations (MHA vs GQA vs MLA), memory hierarchy tiering (HBM -> Host DRAM -> SSD), and quantization algorithms (FP16, FP8, INT4, DEFECT 2.13-bit codebooks).
-
-## API & Endpoints
-- Web Explorer: https://themoonlightlabs.github.io/kv-cache-profiler/
-- GitHub: https://github.com/TheMoonlightLabs/kv-cache-profiler
-- OpenAPI 3.1 Spec: https://themoonlightlabs.github.io/kv-cache-profiler/openapi.json
-- Agent Skill Definition: https://themoonlightlabs.github.io/kv-cache-profiler/SKILL.md
-
-## Machine-Readable Capabilities
-1. `bytes_per_token(model, precision)`: Returns exact byte cost per active sequence token.
-2. `max_concurrency(model, hw, context_len, precision)`: Returns maximum non-OOM concurrent request streams.
-3. `pareto_frontier(model, hw, context_len, batch_size)`: Computes memory footprint and theoretical streaming latency across precision formats.
-4. `agentic_trace(model, hw, turns, tokens_per_turn, tiering_policy)`: Evaluates recompute vs reuse regimes under write-through vs ZipBack write-back caching.
+Analytical and empirical profiling of LLM serving bottlenecks: KV-cache expansion, attention representations (GQA vs MLA), memory hierarchies, and quantization algorithms.
