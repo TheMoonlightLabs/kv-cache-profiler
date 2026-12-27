@@ -48,7 +48,7 @@ MODELS: Dict[str, ModelConfig] = {
         hidden_size=8192,
         head_dim=128,
     ),
-    "deepseek-v3-mla": ModelConfig(
+    "deepseek-v3": ModelConfig(
         name="DeepSeek-V3/R1 (MLA)",
         num_layers=61,
         num_heads=128,
@@ -77,16 +77,6 @@ MODELS: Dict[str, ModelConfig] = {
     ),
 }
 
-# Precision bits per parameter/element
-PRECISION_BITS = {
-    "fp16": 16.0,
-    "bf16": 16.0,
-    "fp8": 8.0,
-    "int4": 4.0,
-    "defect_2bit": 2.13,  # Su et al. arXiv:2612.22714
-    "statetier_int8": 8.0,  # Li et al. arXiv:2612.07603
-}
-
 
 @dataclass
 class HardwareSpecs:
@@ -106,6 +96,13 @@ HARDWARE_PRESETS: Dict[str, HardwareSpecs] = {
         host_dram_gb=512.0,
         pcie_bw_gb_s=64.0,
     ),
+    "8x-h100-sxm": HardwareSpecs(
+        name="8x NVIDIA H100 SXM5 (Node)",
+        gpu_hbm_gb=640.0,
+        gpu_mem_bw_tb_s=26.8,
+        host_dram_gb=2048.0,
+        pcie_bw_gb_s=512.0,
+    ),
     "single-a100-80gb": HardwareSpecs(
         name="NVIDIA A100 SXM4 80GB",
         gpu_hbm_gb=80.0,
@@ -113,77 +110,72 @@ HARDWARE_PRESETS: Dict[str, HardwareSpecs] = {
         host_dram_gb=512.0,
         pcie_bw_gb_s=32.0,
     ),
-    "8x-h100-node": HardwareSpecs(
-        name="8x H100 Node (640GB aggregate HBM)",
-        gpu_hbm_gb=640.0,
-        gpu_mem_bw_tb_s=26.8,
-        host_dram_gb=2048.0,
-        pcie_bw_gb_s=512.0,
+    "apple-m3-max-128gb": HardwareSpecs(
+        name="Apple M3 Max (Unified 128GB)",
+        gpu_hbm_gb=128.0,
+        gpu_mem_bw_tb_s=0.400,
+        host_dram_gb=0.0,
+        pcie_bw_gb_s=400.0,
     ),
-    "edge-rtx4090": HardwareSpecs(
-        name="NVIDIA RTX 4090 24GB",
-        gpu_hbm_gb=24.0,
-        gpu_mem_bw_tb_s=1.008,
-        host_dram_gb=64.0,
-        pcie_bw_gb_s=32.0,
-    ),
+}
+
+# Precision bits per parameter/activation
+PRECISION_BITS: Dict[str, float] = {
+    "fp16": 16.0,
+    "bf16": 16.0,
+    "fp8": 8.0,
+    "int4": 4.0,
+    "defect-2.13bit": 2.13,  # DEFECT (Zhai et al. 2026) 2.13-bit ultra-low quantization
 }
 
 
 class KVCacheProfiler:
-    """Profiles memory requirements, concurrency limits, and latency bottlenecks for LLM serving."""
+    """Analytical profiler for LLM KV cache memory and tiering latency."""
 
     def __init__(self, model_key: str = "llama-3-8b", hw_key: str = "single-h100-sxm"):
         if model_key not in MODELS:
-            raise ValueError(f"Unknown model: {model_key}. Available: {list(MODELS.keys())}")
+            raise ValueError(f"Unknown model: {model_key}. Options: {list(MODELS.keys())}")
         if hw_key not in HARDWARE_PRESETS:
-            raise ValueError(f"Unknown hardware: {hw_key}. Available: {list(HARDWARE_PRESETS.keys())}")
+            raise ValueError(f"Unknown hardware: {hw_key}. Options: {list(HARDWARE_PRESETS.keys())}")
+
         self.model = MODELS[model_key]
         self.hw = HARDWARE_PRESETS[hw_key]
 
     def bytes_per_token(self, precision: str = "bf16") -> float:
-        """Calculate bytes per token stored across all layers."""
+        """Calculates bytes stored in KV cache per sequence token across all layers."""
         bits = PRECISION_BITS.get(precision, 16.0)
         bytes_per_elem = bits / 8.0
-        # elements per layer per token = effective_kv_dim
         return self.model.num_layers * self.model.effective_kv_dim * bytes_per_elem
 
     def token_memory_mb(self, num_tokens: int, precision: str = "bf16") -> float:
-        """Memory in MB for a given number of active tokens."""
-        return (num_tokens * self.bytes_per_token(precision)) / (1024 * 1024)
+        return (self.bytes_per_token(precision) * num_tokens) / (1024**2)
 
     def max_concurrent_context(
         self,
-        reserved_model_weights_gb: float,
-        context_len: int,
-        precision: str = "bf16",
-        tier: str = "hbm",
+        reserved_weights_gb: float = 16.0,
+        precision: str = "fp8",
+        max_hbm_utilization: float = 0.90,
     ) -> int:
-        """Calculate maximum concurrent requests that can be sustained at context_len without OOM."""
-        if tier == "hbm":
-            available_bytes = max(0.0, (self.hw.gpu_hbm_gb - reserved_model_weights_gb)) * (1024**3)
-        elif tier == "host":
-            available_bytes = self.hw.host_dram_gb * (1024**3)
-        else:
-            raise ValueError(f"Unknown tier: {tier}")
-
-        bytes_per_req = self.bytes_per_token(precision) * context_len
-        if bytes_per_req <= 0:
+        """Calculates theoretical maximum tokens that can fit simultaneously in HBM."""
+        avail_hbm_gb = (self.hw.gpu_hbm_gb * max_hbm_utilization) - reserved_weights_gb
+        if avail_hbm_gb <= 0:
             return 0
-        return int(available_bytes // bytes_per_req)
+        bpt = self.bytes_per_token(precision)
+        return int((avail_hbm_gb * (1024**3)) / bpt)
 
     def simulate_agentic_trace(
         self,
-        num_turns: int = 10,
-        tokens_per_turn: int = 1000,
+        num_turns: int = 5,
+        tokens_per_turn: int = 4096,
         batch_size: int = 16,
         reserved_weights_gb: float = 16.0,
-        tiering_policy: str = "write_through",  # "write_through" vs "zipback_writeback"
-        precision: str = "bf16",
+        tiering_policy: str = "zipback_writeback",  # "write_through" | "zipback_writeback"
+        precision: str = "fp8",
     ) -> Dict:
         """
-        Simulates multi-turn agentic history accumulation (as observed in SWE-bench / ZipBack paper).
-        Evaluates when recompute regime is entered vs reuse regime.
+        Simulates multi-turn agent execution memory footprints.
+        ZipBack (Moon et al. 2026) uses non-inclusive write-back eviction to host memory
+        with zero-recompute GPU paging, eliminating duplicate HBM storage.
         """
         gpu_hbm_capacity_gb = max(0.0, self.hw.gpu_hbm_gb - reserved_weights_gb)
         host_capacity_gb = self.hw.host_dram_gb
@@ -258,17 +250,42 @@ class KVCacheProfiler:
             # Theoretical decode bandwidth ceiling:
             # Memory bandwidth determines max tokens/sec during decode: BW / (model_weights + kv_per_token)
             bw_bytes_sec = self.hw.gpu_mem_bw_tb_s * (10**12)
-            # Memory streamed per decode token across all batch requests:
-            streaming_bytes = bpt * context_len * batch_size
-            theoretical_kv_streaming_time_ms = (streaming_bytes / bw_bytes_sec) * 1000.0
+            # Assuming a standard 8B model (~16GB weights in fp16, or 8GB in fp8)
+            est_weight_bytes = 16.0 * (1024**3) if prec_key in ["fp16", "bf16"] else 8.0 * (1024**3)
+            bytes_read_per_step = est_weight_bytes + (total_mem_gb * (1024**3))
+            tokens_per_sec_bound = (bw_bytes_sec / bytes_read_per_step) * batch_size
 
             results.append({
                 "precision": prec_key,
-                "bits_per_element": bits,
+                "bits_per_param": bits,
                 "bytes_per_token": round(bpt, 2),
-                "memory_gb": round(total_mem_gb, 3),
+                "memory_gb": round(total_mem_gb, 2),
                 "compression_ratio": round(compression_ratio, 2),
-                "kv_stream_time_ms": round(theoretical_kv_streaming_time_ms, 3),
+                "theoretical_decode_tokens_sec": round(tokens_per_sec_bound, 1),
             })
 
+        return results
+
+    def batch_simulate_context_sweep(
+        self,
+        batch_size: int,
+        context_window_steps: List[int],
+        precision: str = "fp16",
+    ) -> List[Dict[str, float]]:
+        """Fast sweep across context windows for high-throughput Pareto and capacity planning."""
+        bpt = self.bytes_per_token(precision)
+        hbm_cap = self.hw.gpu_hbm_gb
+        results = []
+        for ctx in context_window_steps:
+            total_tokens = ctx * batch_size
+            total_bytes = total_tokens * bpt
+            kv_gb = total_bytes / (1024**3)
+            fits = kv_gb <= hbm_cap
+            occupancy = min(100.0, (kv_gb / hbm_cap) * 100.0) if hbm_cap > 0 else 0.0
+            results.append({
+                "context_length": ctx,
+                "kv_cache_gib": round(kv_gb, 4),
+                "fits_in_hbm": fits,
+                "hbm_occupancy_pct": round(occupancy, 2),
+            })
         return results
