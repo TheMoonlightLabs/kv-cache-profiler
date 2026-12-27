@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KV-Cache Memory & Serving Bottleneck Explorer</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --text: #f8fafc;
+      --accent: #38bdf8;
+      --border: #334155;
+      --highlight: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 2rem;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.5rem;
+      margin-bottom: 2rem;
+    }
+    h1 {
+      margin: 0 0 0.5rem 0;
+      color: var(--accent);
+      font-size: 1.8rem;
+    }
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.95rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 2rem;
+    }
+    @media (max-width: 800px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.5rem;
+    }
+    .form-group {
+      margin-bottom: 1.2rem;
+    }
+    label {
+      display: block;
+      font-weight: 600;
+      margin-bottom: 0.4rem;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+    select, input {
+      width: 100%;
+      background: #0b1120;
+      border: 1px solid var(--border);
+      color: #fff;
+      padding: 0.6rem;
+      border-radius: 6px;
+      box-sizing: border-box;
+      font-size: 0.9rem;
+    }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .stat-box {
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1rem;
+    }
+    .stat-box .title {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+    }
+    .stat-box .value {
+      font-size: 1.4rem;
+      font-weight: bold;
+      color: var(--highlight);
+      margin-top: 0.3rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 1rem;
+      font-size: 0.85rem;
+    }
+    th, td {
+      padding: 0.6rem 0.8rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: #0b1120;
+      color: #94a3b8;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.2rem 0.5rem;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .badge-gain { background: #064e3b; color: #34d399; }
+    .footer-links {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.85rem;
+      color: #94a3b8;
+    }
+    .footer-links a {
+      color: var(--accent);
+      text-decoration: none;
+      margin-right: 1.5rem;
+    }
+    .code-snippet {
+      background: #0b1120;
+      padding: 1rem;
+      border-radius: 6px;
+      font-family: monospace;
+      font-size: 0.8rem;
+      overflow-x: auto;
+      margin-top: 1rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>⚡ KV-Cache Serving & Memory Hierarchy Profiler</h1>
+      <div class="subtitle">
+        Empirical evaluation of LLM inference bottlenecks: Multi-head Latent Attention (MLA), KV quantization (DEFECT 2.13b, FP8), and agentic write-back hierarchies (ZipBack).
+      </div>
+    </header>
+
+    <div class="grid">
+      <!-- Input Controls -->
+      <div class="card">
+        <h3>Configuration</h3>
+        <div class="form-group">
+          <label for="modelSelect">Target Model</label>
+          <select id="modelSelect">
+            <option value="llama-3-8b">Meta Llama 3 8B (GQA 8 kv-heads)</option>
+            <option value="llama-3-70b">Meta Llama 3 70B (GQA 8 kv-heads)</option>
+            <option value="deepseek-v3-mla">DeepSeek-V3 / R1 (MLA 576-dim)</option>
+            <option value="mistral-7b">Mistral 7B v0.3</option>
+            <option value="qwen-2.5-72b">Qwen 2.5 72B</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="hwSelect">Accelerator Architecture</label>
+          <select id="hwSelect">
+            <option value="single-h100-sxm">NVIDIA H100 SXM5 (80GB, 3.35 TB/s)</option>
+            <option value="single-a100-80gb">NVIDIA A100 SXM4 (80GB, 2.04 TB/s)</option>
+            <option value="8x-h100-node">8x H100 Node (640GB, 26.8 TB/s)</option>
+            <option value="edge-rtx4090">NVIDIA RTX 4090 (24GB, 1.01 TB/s)</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="contextLen">Context Length (Tokens)</label>
+          <input type="number" id="contextLen" value="8192" step="1024" min="512" max="131072">
+        </div>
+
+        <div class="form-group">
+          <label for="batchSize">Batch Concurrency</label>
+          <input type="number" id="batchSize" value="16" min="1" max="512">
+        </div>
+
+        <div class="form-group">
+          <label for="reservedWeights">Reserved Model Weights (GB)</label>
+          <input type="number" id="reservedWeights" value="16" min="0" max="600">
+        </div>
+
+        <div class="form-group">
+          <label for="precision">KV Precision</label>
+          <select id="precision">
+            <option value="bf16">BF16 / FP16 (16-bit)</option>
+            <option value="fp8">FP8 (8-bit)</option>
+            <option value="int4">INT4 (4-bit)</option>
+            <option value="defect_2bit">DEFECT (2.13-bit codebook)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Live Dashboard -->
+      <div>
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="title">Bytes / Token</div>
+            <div class="value" id="valBytesPerToken">128.0 KB</div>
+          </div>
+          <div class="stat-box">
+            <div class="title">Total Active KV Cache</div>
+            <div class="value" id="valTotalKvGb">16.0 GB</div>
+          </div>
+          <div class="stat-box">
+            <div class="title">Max HBM Concurrency</div>
+            <div class="value" id="valMaxHbmConcur">64 reqs</div>
+          </div>
+          <div class="stat-box">
+            <div class="title">KV Streaming Latency</div>
+            <div class="value" id="valKvStreamMs">4.78 ms</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Compression Pareto Frontier</h3>
+          <table id="paretoTable">
+            <thead>
+              <tr>
+                <th>Format</th>
+                <th>Bits/Elem</th>
+                <th>Bytes/Token</th>
+                <th>Total KV (GB)</th>
+                <th>Ratio</th>
+                <th>Stream Latency</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="card" style="margin-top: 1.5rem;">
+          <h3>CLI & API Quickstart</h3>
+          <div class="code-snippet">
+# Install via pip or clone directly
+git clone https://github.com/TheMoonlightLabs/kv-cache-profiler.git
+cd kv-cache-profiler
+
+# Run Pareto frontier simulation
+python3 -m kvcache_profiler.cli --model deepseek-v3-mla --mode pareto
+
+# Simulate Agentic multi-turn SWE-bench trace (ZipBack vs Write-Through)
+python3 -m kvcache_profiler.cli --model llama-3-70b --mode agentic-trace
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer-links">
+      <a href="https://github.com/TheMoonlightLabs/kv-cache-profiler">GitHub Repository</a>
+      <a href="./openapi.json">OpenAPI Spec</a>
+      <a href="./SKILL.md">Agent Skill Guide</a>
+      <a href="./llms.txt">LLMs.txt</a>
+    </div>
+  </div>
+
+  <script>
+    const MODELS = {
+      "llama-3-8b": { layers: 32, kvDim: 2048, isMla: false },
+      "llama-3-70b": { layers: 80, kvDim: 2048, isMla: false },
+      "deepseek-v3-mla": { layers: 61, kvDim: 576, isMla: true },
+      "mistral-7b": { layers: 32, kvDim: 2048, isMla: false },
+      "qwen-2.5-72b": { layers: 80, kvDim: 2048, isMla: false }
+    };
+
+    const HARDWARE = {
+      "single-h100-sxm": { hbm: 80, bwTb: 3.35 },
+      "single-a100-80gb": { hbm: 80, bwTb: 2.039 },
+      "8x-h100-node": { hbm: 640, bwTb: 26.8 },
+      "edge-rtx4090": { hbm: 24, bwTb: 1.008 }
+    };
+
+    const PRECISIONS = {
+      "bf16": 16.0,
+      "fp8": 8.0,
+      "int4": 4.0,
+      "defect_2bit": 2.13
+    };
+
+    function recalculate() {
+      const modelKey = document.getElementById("modelSelect").value;
+      const hwKey = document.getElementById("hwSelect").value;
+      const ctx = parseInt(document.getElementById("contextLen").value) || 8192;
+      const batch = parseInt(document.getElementById("batchSize").value) || 16;
+      const weightsGb = parseFloat(document.getElementById("reservedWeights").value) || 16;
+      const precKey = document.getElementById("precision").value;
+
+      const m = MODELS[modelKey];
+      const hw = HARDWARE[hwKey];
+      const bits = PRECISIONS[precKey];
+
+      const elementsPerToken = m.layers * m.kvDim;
+      const bytesPerToken = elementsPerToken * (bits / 8.0);
+      const totalTokens = ctx * batch;
+      const totalKvBytes = totalTokens * bytesPerToken;
+      const totalKvGb = totalKvBytes / (1024 ** 3);
+
+      const availableHbmBytes = Math.max(0, (hw.hbm - weightsGb)) * (1024 ** 3);
+      const bytesPerReq = bytesPerToken * ctx;
+      const maxHbmConcur = bytesPerReq > 0 ? Math.floor(availableHbmBytes / bytesPerReq) : 0;
+
+      const streamLatencyMs = ((totalKvBytes) / (hw.bwTb * 1e12)) * 1000.0;
+
+      document.getElementById("valBytesPerToken").innerText = (bytesPerToken >= 1024) 
+        ? (bytesPerToken / 1024).toFixed(1) + " KB" 
+        : bytesPerToken.toFixed(0) + " B";
+      document.getElementById("valTotalKvGb").innerText = totalKvGb.toFixed(2) + " GB";
+      document.getElementById("valMaxHbmConcur").innerText = maxHbmConcur + " reqs";
+      document.getElementById("valKvStreamMs").innerText = streamLatencyMs.toFixed(2) + " ms";
+
+      // Table Pareto
+      const baselineBpt = elementsPerToken * 2.0;
+      const tbody = document.querySelector("#paretoTable tbody");
+      tbody.innerHTML = "";
+      for (const [pKey, pBits] of Object.entries(PRECISIONS)) {
+        const pBpt = elementsPerToken * (pBits / 8.0);
+        const pMemGb = (pBpt * ctx * batch) / (1024 ** 3);
+        const pRatio = (baselineBpt / pBpt).toFixed(2);
+        const pLatMs = ((pBpt * ctx * batch) / (hw.bwTb * 1e12) * 1000).toFixed(2);
+
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><strong>${pKey}</strong></td>
+          <td>${pBits.toFixed(2)}</td>
+          <td>${(pBpt / 1024).toFixed(1)} KB</td>
+          <td>${pMemGb.toFixed(2)} GB</td>
+          <td><span class="badge badge-gain">${pRatio}x</span></td>
+          <td>${pLatMs} ms</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    ["modelSelect", "hwSelect", "contextLen", "batchSize", "reservedWeights", "precision"].forEach(id => {
+      document.getElementById(id).addEventListener("input", recalculate);
+    });
+
+    recalculate();
+  </script>
+</body>
+</html>
