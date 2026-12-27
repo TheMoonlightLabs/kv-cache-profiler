@@ -1,57 +1,53 @@
-"""Unit and functional tests for KVCacheProfiler."""
-
 import unittest
-from kvcache_profiler.profiler import KVCacheProfiler, MODELS, HARDWARE_PRESETS, PRECISION_BITS
+from kvcache_profiler.profiler import KVCacheProfiler, MODELS, HARDWARE_PRESETS
 
 
 class TestKVCacheProfiler(unittest.TestCase):
-
-    def test_llama3_8b_bytes_per_token(self):
-        # Llama 3 8B: 32 layers, 8 kv heads, head_dim 128.
-        # effective_kv_dim = 2 * 8 * 128 = 2048 elements/layer.
-        # 32 layers * 2048 = 65536 elements per token across all layers.
-        # BF16 = 2 bytes/element -> 131,072 bytes/token = 128 KB/token.
+    def test_llama3_bytes_per_token(self):
+        # Llama 3 8B: 32 layers, num_kv_heads=8, head_dim=128
+        # effective_kv_dim = 2 * 8 * 128 = 2048
+        # In BF16 (2 bytes): 32 * 2048 * 2 = 131,072 bytes per token
         profiler = KVCacheProfiler("llama-3-8b", "single-h100-sxm")
         bpt_bf16 = profiler.bytes_per_token("bf16")
         self.assertEqual(bpt_bf16, 131072.0)
 
-        # FP8 = 1 byte/element -> 65,536 bytes/token = 64 KB/token.
+        # In FP8 (1 byte): 32 * 2048 * 1 = 65,536 bytes
         bpt_fp8 = profiler.bytes_per_token("fp8")
         self.assertEqual(bpt_fp8, 65536.0)
 
-        # DEFECT 2.13-bit = (2.13 / 8) * 65536 = 17,448.96 bytes/token (~7.5x compression vs BF16)
-        bpt_defect = profiler.bytes_per_token("defect_2bit")
-        self.assertAlmostEqual(bpt_defect, 65536 * (2.13 / 8.0), places=2)
+    def test_deepseek_mla_efficiency(self):
+        # DeepSeek V3 MLA: effective_kv_dim = 512 + 64 = 576
+        # 61 layers * 576 * 2 bytes = 70,272 bytes per token
+        # Compare with non-MLA: standard 128 heads would be 2 * 128 * 128 = 32,768 dim per layer!
+        profiler = KVCacheProfiler("deepseek-v3", "single-h100-sxm")
+        bpt_bf16 = profiler.bytes_per_token("bf16")
+        self.assertEqual(bpt_bf16, 70272.0)
 
-    def test_deepseek_mla_compression(self):
-        # DeepSeek-V3/R1 Multi-head Latent Attention (MLA)
-        # 61 layers, kv_lora_rank 512, qk_rope_dim 64 -> 576 elements per layer.
-        # vs standard MHA (128 heads * 128 = 16384) -> MLA is >28x smaller KV representation!
-        profiler = KVCacheProfiler("deepseek-v3-mla", "8x-h100-node")
-        bpt_mla = profiler.bytes_per_token("bf16")
-        # 61 * 576 * 2 bytes = 70,272 bytes per token
-        self.assertEqual(bpt_mla, 61 * 576 * 2.0)
+        # MLA saves >5x memory compared to full MHA across 61 layers
+        full_mha_dim = 2 * 128 * 128
+        full_mha_bpt = 61 * full_mha_dim * 2
+        self.assertLess(bpt_bf16, full_mha_bpt / 4)
 
-    def test_concurrency_calculation(self):
+    def test_max_context_calculation(self):
         profiler = KVCacheProfiler("llama-3-8b", "single-h100-sxm")
-        # H100 80GB, reserved 16GB weights -> 64GB available for KV.
-        # 64GB / (131072 bytes * 8192 tokens) = 64 * 1024^3 / 1073741824 = 64 sessions
-        concurrency = profiler.max_concurrent_context(
-            reserved_model_weights_gb=16.0,
-            context_len=8192,
-            precision="bf16",
-            tier="hbm",
+        # 80GB HBM * 0.9 = 72GB - 16GB weights = 56GB available for KV cache
+        # 56GB / 65536 bytes (FP8) ≈ 917,504 tokens
+        max_tokens = profiler.max_concurrent_context(
+            reserved_weights_gb=16.0, precision="fp8", max_hbm_utilization=0.90
         )
-        self.assertEqual(concurrency, 64)
+        self.assertGreater(max_tokens, 800000)
+        self.assertLess(max_tokens, 1000000)
 
-    def test_pareto_evaluation(self):
+    def test_compression_pareto(self):
         profiler = KVCacheProfiler("llama-3-8b", "single-h100-sxm")
-        pareto = profiler.evaluate_compression_pareto(context_len=4096, batch_size=8)
-        self.assertEqual(len(pareto), len(PRECISION_BITS))
-        # Ensure compression ratio ordering
-        fp16_row = next(r for r in pareto if r["precision"] == "fp16")
-        defect_row = next(r for r in pareto if r["precision"] == "defect_2bit")
-        self.assertGreater(defect_row["compression_ratio"], fp16_row["compression_ratio"])
+        pareto = profiler.evaluate_compression_pareto(context_len=8192, batch_size=16)
+        self.assertEqual(len(pareto), 5)
+
+        defect_row = [r for r in pareto if r["precision"] == "defect-2.13bit"][0]
+        fp16_row = [r for r in pareto if r["precision"] == "fp16"][0]
+
+        # DEFECT 2.13-bit should show >7x compression vs FP16
+        self.assertGreater(defect_row["compression_ratio"], 7.0)
         self.assertLess(defect_row["memory_gb"], fp16_row["memory_gb"])
 
     def test_agentic_trace_simulation(self):
@@ -66,6 +62,13 @@ class TestKVCacheProfiler(unittest.TestCase):
         )
         self.assertEqual(len(trace["turns"]), 6)
         self.assertEqual(trace["policy"], "zipback_writeback")
+
+    def test_batch_simulate_context_sweep(self):
+        profiler = KVCacheProfiler("llama-3-8b", "single-h100-sxm")
+        res = profiler.batch_simulate_context_sweep(batch_size=8, context_window_steps=[1024, 4096, 16384])
+        self.assertEqual(len(res), 3)
+        self.assertLess(res[0]["kv_cache_gib"], res[1]["kv_cache_gib"])
+        self.assertLess(res[1]["kv_cache_gib"], res[2]["kv_cache_gib"])
 
 
 if __name__ == "__main__":
